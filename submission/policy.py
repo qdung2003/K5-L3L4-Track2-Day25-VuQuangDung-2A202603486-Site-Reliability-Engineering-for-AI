@@ -19,12 +19,18 @@ import time
 # --------------------------------------------------------------------------
 CONFIG = {
     "primary_model": "main-large",
-    "fallback_model": None,          # e.g. "fallback-small"; None = no fallback
-    "max_attempts": 1,               # total tries per model (1 = no retry)
+    "fallback_model": "fallback-small",  # degrade to the small model when main fails / breaker open
+    "max_attempts": 3,               # total tries per model (1 = no retry)
+    "backoff_base_s": 0.05,          # full-jitter base: U(0, min(cap, base*2^attempt))
+    "backoff_cap_s": 0.3,            # cap per wait, keeps one retry well inside the 800 ms TTFT SLO
     "request_timeout_s": 10.0,       # per provider call
-    "max_inflight": 1000,            # gateway concurrency cap (C)
-    "tenant_rate_per_s": 1000.0,     # token-bucket refill per tenant, requests/s (C)
-    "tenant_burst": 1000,            # token-bucket capacity per tenant (C)
+    "max_inflight": 14,              # gateway concurrency cap (C)
+    "shed_p95_ttft_ms": 650.0,       # latency guard: shed when recent p95 TTFT is this close to the SLO...
+    "shed_min_inflight": 10,         # ...and the queue behind the 6 decode slots is already long
+    "tenant_rate_per_s": 10.0,       # token-bucket refill per tenant, requests/s (C)
+    "tenant_burst": 20,              # token-bucket capacity per tenant (C)
+    "fair_inflight": 6,              # gateway counts as congested from this many in-flight requests...
+    "fair_reserve": 0.5,             # ...then a tenant whose bucket is below 50% (over its share) is refused
     "breaker_failure_threshold": 5,  # consecutive failures that open the breaker (B)
     "breaker_reset_s": 2.0,          # how long the breaker stays open (B)
 }
@@ -40,12 +46,22 @@ def backoff_delay(attempt: int, retry_after_s: float | None, rng: random.Random)
     else None. TODO: exponential backoff with full jitter, honour retry-after,
     and cap the delay so a retry never blows the TTFT SLO on its own.
     """
-    return 0.0
+    ceiling = min(CONFIG["backoff_cap_s"], CONFIG["backoff_base_s"] * (2 ** attempt))
+    delay = rng.uniform(0.0, ceiling)          # full jitter
+    if retry_after_s is not None:              # never come back sooner than the server asked
+        delay = max(delay, retry_after_s)      # (429 itself is not retried, see is_retryable)
+    return delay
+
+
+# Transient server-side failures: overloaded (503), gateway/upstream timeout (504),
+# bad gateway / broken stream (502), generic 500. Any other 4xx is a property of the
+# request itself (bad body, bad key, unknown model): retrying cannot change the answer.
+RETRYABLE = frozenset({500, 502, 503, 504})
 
 
 def is_retryable(status: int) -> bool:
     """Which provider statuses are worth retrying? TODO: decide and justify."""
-    return False
+    return status in RETRYABLE
 
 
 # --------------------------------------------------------------------------
@@ -60,12 +76,36 @@ class CircuitBreaker:
         self.failure_threshold = failure_threshold
         self.reset_s = reset_s
         self.state = "closed"
+        self.failures = 0           # consecutive failures while closed
+        self.opened_at = 0.0
+        self.probe_in_flight = False
+        self.lock = threading.Lock()
 
     def allow(self) -> bool:
-        return True
+        with self.lock:
+            if self.state == "closed":
+                return True
+            if self.state == "open":
+                if now() - self.opened_at < self.reset_s:
+                    return False
+                self.state = "half_open"    # cool-down over: let exactly one probe through
+                self.probe_in_flight = False
+            if self.probe_in_flight:        # half-open, probe already out: others go to fallback
+                return False
+            self.probe_in_flight = True
+            return True
 
     def record(self, success: bool) -> None:
-        pass
+        with self.lock:
+            if success:
+                self.state, self.failures, self.probe_in_flight = "closed", 0, False
+                return
+            if self.state == "half_open":   # probe failed: back to open, restart cool-down
+                self.state, self.opened_at, self.probe_in_flight = "open", now(), False
+                return
+            self.failures += 1
+            if self.state == "closed" and self.failures >= self.failure_threshold:
+                self.state, self.opened_at = "open", now()
 
 
 # --------------------------------------------------------------------------
@@ -80,9 +120,30 @@ class TokenBucket:
         self.rate_per_s = rate_per_s
         self.burst = burst
         self.lock = threading.Lock()
+        self.tokens = float(burst)   # start full: a tenant's first burst is allowed
+        self.ts = now()
 
     def allow(self) -> bool:
-        return True
+        with self.lock:              # refill + take must be one atomic step
+            t = now()
+            self.tokens = min(float(self.burst), self.tokens + (t - self.ts) * self.rate_per_s)
+            self.ts = t
+            if self.tokens < 1.0:
+                return False
+            # Fair share under contention: a bucket below `fair_reserve` of its burst
+            # means this tenant has been sending faster than its rate. While the
+            # gateway is congested, only tenants still inside their share get in, so
+            # the headroom left before max_inflight goes to light tenants.
+            if (_load["inflight"] >= CONFIG["fair_inflight"]
+                    and self.tokens < self.burst * CONFIG["fair_reserve"]):
+                return False
+            self.tokens -= 1.0
+            return True
+
+
+# Last in-flight count the gateway reported to should_shed (a gateway signal,
+# read by TokenBucket on the next request; slightly stale by design).
+_load = {"inflight": 0}
 
 
 # --------------------------------------------------------------------------
@@ -94,7 +155,16 @@ def should_shed(inflight: int, recent_p95_ttft_ms: float | None) -> bool:
     `inflight` = requests currently inside the gateway; `recent_p95_ttft_ms` =
     p95 TTFT of the last ~50 completed requests (None until enough data).
     TODO: shed on CONFIG["max_inflight"] and/or on latency."""
-    return False
+    _load["inflight"] = inflight
+    if inflight >= CONFIG["max_inflight"]:
+        return True
+    # Latency guard: recent requests already near the SLO and there is a queue
+    # behind the decode slots. Only applies above `shed_min_inflight`, so the
+    # gateway always keeps admitting some work and the p95 signal keeps updating
+    # (shedding everything on latency alone would freeze recent_p95 forever).
+    return (recent_p95_ttft_ms is not None
+            and recent_p95_ttft_ms > CONFIG["shed_p95_ttft_ms"]
+            and inflight >= CONFIG["shed_min_inflight"])
 
 
 def now() -> float:
